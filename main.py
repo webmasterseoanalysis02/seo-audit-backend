@@ -14,7 +14,10 @@ Then open http://127.0.0.1:8000/docs for interactive API docs (free, from FastAP
 
 import os
 import re
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 from typing import Optional
 
 import httpx
@@ -392,6 +395,340 @@ def _header_block(title_flowables: list, logo_flowable, total_width=162 * mm, lo
     return tbl
 
 
+def _health_label(score: int):
+    if score >= 90:
+        return "Excellent", colors.HexColor("#1F8A5B")
+    if score >= 75:
+        return "Good", colors.HexColor("#4C9A2A")
+    if score >= 50:
+        return "Needs work", colors.HexColor("#D98A0B")
+    return "Poor", colors.HexColor("#C4382B")
+
+
+_GAUGE_STOPS = [(0.0, (196, 56, 43)), (0.35, (232, 137, 43)), (0.65, (230, 194, 46)), (1.0, (31, 138, 91))]
+
+
+def _lerp_color(stops, t):
+    for i in range(len(stops) - 1):
+        p0, c0 = stops[i]
+        p1, c1 = stops[i + 1]
+        if t <= p1:
+            f = 0 if p1 == p0 else (t - p0) / (p1 - p0)
+            return colors.Color(*[(c0[k] + (c1[k] - c0[k]) * f) / 255.0 for k in range(3)])
+    return colors.Color(*[v / 255.0 for v in stops[-1][1]])
+
+
+_INK = colors.HexColor("#151A16")
+_MUTED = colors.HexColor("#5B6660")
+_CARD_BG = colors.HexColor("#F7F8F7")
+
+
+class Card(Flowable):
+    """Rounded dashboard card with a title; subclasses implement draw_body()."""
+
+    def __init__(self, width, height, title=""):
+        Flowable.__init__(self)
+        self.cw = width
+        self.ch = height
+        self.title = title
+
+    def wrap(self, availWidth, availHeight):
+        return (self.cw, self.ch)
+
+    def draw(self):
+        c = self.canv
+        c.setFillColor(_CARD_BG)
+        c.setStrokeColor(colors.HexColor("#E1E5E1"))
+        c.setLineWidth(0.6)
+        c.roundRect(0, 0, self.cw, self.ch, 3 * mm, fill=1, stroke=1)
+        if self.title:
+            c.setFillColor(_INK)
+            c.setFont("Helvetica-Bold", 9.5)
+            c.drawString(4 * mm, self.ch - 7 * mm, self.title)
+        self.draw_body(c)
+
+    def draw_body(self, c):
+        pass
+
+
+class HealthCard(Card):
+    """Semicircle health gauge (red -> green) with a knob at the score, like Ahrefs' Health Score."""
+
+    def __init__(self, width, height, score, subtitle):
+        Card.__init__(self, width, height, "Health score")
+        self.score = max(0, min(100, int(score)))
+        self.subtitle = subtitle
+
+    def draw_body(self, c):
+        import math
+        cx = self.cw / 2.0
+        R, r, cy = 27 * mm, 18.5 * mm, 21 * mm
+        n = 90
+        step = 180.0 / n
+        for i in range(n):
+            c.setFillColor(_lerp_color(_GAUGE_STOPS, (i + 0.5) / n))
+            c.wedge(cx - R, cy - R, cx + R, cy + R, 180 - (i + 1) * step, step + 0.8, stroke=0, fill=1)
+        c.setFillColor(_CARD_BG)
+        c.circle(cx, cy, r, stroke=0, fill=1)
+        a = math.radians(180 - self.score / 100.0 * 180)
+        rm = (R + r) / 2.0
+        c.setFillColor(colors.white)
+        c.setStrokeColor(_INK)
+        c.setLineWidth(1.2)
+        c.circle(cx + rm * math.cos(a), cy + rm * math.sin(a), 2.2 * mm, stroke=1, fill=1)
+        label, col = _health_label(self.score)
+        c.setFillColor(_INK)
+        c.setFont("Helvetica-Bold", 28)
+        c.drawCentredString(cx, cy + 1.5 * mm, str(self.score))
+        c.setFillColor(colors.HexColor("#8A938C"))
+        c.setFont("Helvetica", 7)
+        c.drawCentredString(cx, cy - 3.5 * mm, "/100")
+        c.setFont("Helvetica", 6.5)
+        c.drawCentredString(cx - rm, cy - 4 * mm, "0")
+        c.drawCentredString(cx + rm, cy - 4 * mm, "100")
+        c.setFillColor(col)
+        c.roundRect(cx - 14 * mm, 8 * mm, 28 * mm, 6 * mm, 3 * mm, stroke=0, fill=1)
+        c.setFillColor(colors.white)
+        c.setFont("Helvetica-Bold", 8)
+        c.drawCentredString(cx, 9.9 * mm, label)
+        c.setFillColor(_MUTED)
+        c.setFont("Helvetica", 6.8)
+        c.drawCentredString(cx, 3.2 * mm, self.subtitle)
+
+
+class IssuesDistCard(Card):
+    """Horizontal bars for Issues / Warnings / Opportunities, like Ahrefs' Issues distribution."""
+
+    def __init__(self, width, height, counts, pages):
+        Card.__init__(self, width, height, "Issues distribution")
+        self.counts = counts
+        self.pages = pages
+
+    def draw_body(self, c):
+        rows = [("Issues", self.counts.get("Issue", 0), colors.HexColor("#C4382B")),
+                ("Warnings", self.counts.get("Warning", 0), colors.HexColor("#D98A0B")),
+                ("Opportunities", self.counts.get("Opportunity", 0), colors.HexColor("#1F8A5B"))]
+        mx = max(max(v for _, v, _ in rows), 1)
+        x_bar = 30 * mm
+        bar_w = self.cw - x_bar - 13 * mm
+        y = self.ch - 20 * mm
+        for label, v, col in rows:
+            c.setFillColor(_INK)
+            c.setFont("Helvetica", 8.5)
+            c.drawString(4 * mm, y + 1.3 * mm, label)
+            c.setFillColor(colors.HexColor("#E8EBE8"))
+            c.roundRect(x_bar, y, bar_w, 4.6 * mm, 2.3 * mm, stroke=0, fill=1)
+            if v > 0:
+                c.setFillColor(col)
+                c.roundRect(x_bar, y, max(bar_w * v / mx, 4.6 * mm), 4.6 * mm, 2.3 * mm, stroke=0, fill=1)
+            c.setFillColor(_INK)
+            c.setFont("Helvetica-Bold", 9)
+            c.drawRightString(self.cw - 4 * mm, y + 1.3 * mm, str(v))
+            y -= 11 * mm
+        total = sum(v for _, v, _ in rows)
+        c.setFillColor(_MUTED)
+        c.setFont("Helvetica", 6.8)
+        c.drawString(4 * mm, 3.2 * mm, f"{total} issue instances across {self.pages} pages")
+
+
+class DonutCard(Card):
+    """Donut chart with a legend, like Ahrefs' URL distribution cards."""
+
+    def __init__(self, width, height, title, segments, center_value, center_label):
+        Card.__init__(self, width, height, title)
+        self.segments = segments
+        self.center_value = center_value
+        self.center_label = center_label
+
+    def draw_body(self, c):
+        cx, cy = 22 * mm, (self.ch - 10 * mm) / 2.0
+        R, r = 15 * mm, 9.5 * mm
+        total = sum(v for _, v, _ in self.segments)
+        if total <= 0:
+            c.setFillColor(colors.HexColor("#E8EBE8"))
+            c.circle(cx, cy, R, stroke=0, fill=1)
+        else:
+            start = 90.0
+            for _, v, col in self.segments:
+                if v <= 0:
+                    continue
+                ext = 360.0 * v / total
+                c.setFillColor(col)
+                c.setStrokeColor(colors.white)
+                c.setLineWidth(0.8)
+                c.wedge(cx - R, cy - R, cx + R, cy + R, start, ext, stroke=1, fill=1)
+                start += ext
+        c.setFillColor(_CARD_BG)
+        c.circle(cx, cy, r, stroke=0, fill=1)
+        c.setFillColor(_INK)
+        c.setFont("Helvetica-Bold", 14)
+        c.drawCentredString(cx, cy - 1 * mm, str(self.center_value))
+        c.setFillColor(_MUTED)
+        c.setFont("Helvetica", 6.3)
+        c.drawCentredString(cx, cy - 5 * mm, self.center_label)
+        y = cy + (len(self.segments) * 7 * mm) / 2.0 - 4 * mm
+        for label, v, col in self.segments:
+            c.setFillColor(col)
+            c.roundRect(41 * mm, y, 2.6 * mm, 2.6 * mm, 0.5 * mm, stroke=0, fill=1)
+            c.setFillColor(_INK)
+            c.setFont("Helvetica", 8)
+            c.drawString(45 * mm, y + 0.3 * mm, label)
+            c.setFont("Helvetica-Bold", 8.5)
+            c.drawRightString(self.cw - 4 * mm, y + 0.3 * mm, str(v))
+            y -= 7 * mm
+
+
+def _draw_screen(c, data, x, y, w, h, radius):
+    """Draw a screenshot clipped to a rounded rect; grey placeholder if unavailable."""
+    c.saveState()
+    p = c.beginPath()
+    p.roundRect(x, y, w, h, radius)
+    c.clipPath(p, stroke=0, fill=0)
+    drawn = False
+    if data:
+        try:
+            c.drawImage(ImageReader(BytesIO(data)), x, y, w, h, preserveAspectRatio=False)
+            drawn = True
+        except Exception:
+            drawn = False
+    if not drawn:
+        c.setFillColor(colors.HexColor("#E8EBE8"))
+        c.rect(x, y, w, h, stroke=0, fill=1)
+        c.setFillColor(_MUTED)
+        c.setFont("Helvetica", 6.5)
+        c.drawCentredString(x + w / 2.0, y + h / 2.0, "Preview unavailable")
+    c.restoreState()
+
+
+class DeviceShowcase(Flowable):
+    """Homepage shown on a desktop (iMac-style), tablet (iPad-style) and phone (iPhone-style) frame."""
+
+    def __init__(self, shots, width=162 * mm, height=80 * mm):
+        Flowable.__init__(self)
+        self.shots = shots
+        self.cw = width
+        self.ch = height
+        self.hAlign = "CENTER"
+
+    def wrap(self, availWidth, availHeight):
+        return (self.cw, self.ch)
+
+    def _label(self, c, cx, name, spec):
+        c.setFillColor(_INK)
+        c.setFont("Helvetica-Bold", 7.5)
+        c.drawCentredString(cx, 7 * mm, name)
+        c.setFillColor(_MUTED)
+        c.setFont("Helvetica", 6.5)
+        c.drawCentredString(cx, 3.6 * mm, spec)
+
+    def draw(self):
+        c = self.canv
+        c.setFillColor(_CARD_BG)
+        c.setStrokeColor(colors.HexColor("#E1E5E1"))
+        c.setLineWidth(0.6)
+        c.roundRect(0, 0, self.cw, self.ch, 3 * mm, fill=1, stroke=1)
+        c.setFillColor(_INK)
+        c.setFont("Helvetica-Bold", 9.5)
+        c.drawString(4 * mm, self.ch - 7 * mm, "Homepage preview across devices")
+        y0 = 12 * mm
+
+        # --- desktop (iMac-style) ---
+        dx, dw, bez, chin = 7 * mm, 70 * mm, 2.2 * mm, 8 * mm
+        sw = dw - 2 * bez
+        sh = sw / 1.6
+        base_h, neck_h = 2 * mm, 6 * mm
+        body_y = y0 + base_h + neck_h
+        body_h = sh + bez + chin
+        c.setFillColor(colors.HexColor("#D3D6DB"))
+        c.roundRect(dx + dw * 0.30, y0, dw * 0.40, base_h, 1 * mm, stroke=0, fill=1)
+        c.setFillColor(colors.HexColor("#C4C8CE"))
+        neck = c.beginPath()
+        neck.moveTo(dx + dw * 0.44, y0 + base_h)
+        neck.lineTo(dx + dw * 0.56, y0 + base_h)
+        neck.lineTo(dx + dw * 0.53, body_y)
+        neck.lineTo(dx + dw * 0.47, body_y)
+        neck.close()
+        c.drawPath(neck, stroke=0, fill=1)
+        c.setFillColor(colors.HexColor("#E7E9EC"))
+        c.setStrokeColor(colors.HexColor("#C6CAD0"))
+        c.setLineWidth(0.6)
+        c.roundRect(dx, body_y, dw, body_h, 2.2 * mm, stroke=1, fill=1)
+        _draw_screen(c, self.shots.get("desktop"), dx + bez, body_y + chin, sw, sh, 0.8 * mm)
+        self._label(c, dx + dw / 2.0, "Desktop", "iMac  |  1440 x 900")
+
+        # --- tablet (iPad-style, portrait) ---
+        tx, tw, tb = 86 * mm, 36 * mm, 2.4 * mm
+        tsw = tw - 2 * tb
+        tsh = tsw / 0.695
+        th = tsh + 2 * tb
+        ty = y0 + 2 * mm
+        c.setFillColor(colors.HexColor("#1B1C1E"))
+        c.setStrokeColor(colors.HexColor("#4A4D52"))
+        c.setLineWidth(0.8)
+        c.roundRect(tx, ty, tw, th, 4 * mm, stroke=1, fill=1)
+        _draw_screen(c, self.shots.get("tablet"), tx + tb, ty + tb, tsw, tsh, 1.8 * mm)
+        c.setFillColor(colors.HexColor("#3A3C40"))
+        c.circle(tx + tw / 2.0, ty + th - tb / 2.0, 0.5 * mm, stroke=0, fill=1)
+        self._label(c, tx + tw / 2.0, "Tablet", "iPad  |  820 x 1180")
+
+        # --- phone (iPhone-style) ---
+        px, pw, pb = 132 * mm, 23 * mm, 1.5 * mm
+        psw = pw - 2 * pb
+        psh = psw / 0.462
+        ph = psh + 2 * pb
+        py = y0 + 2 * mm
+        c.setFillColor(colors.HexColor("#2A2C2E"))
+        c.rect(px - 0.5 * mm, py + ph * 0.66, 0.5 * mm, 5 * mm, stroke=0, fill=1)
+        c.rect(px + pw, py + ph * 0.56, 0.5 * mm, 7 * mm, stroke=0, fill=1)
+        c.setFillColor(colors.HexColor("#1B1C1E"))
+        c.setStrokeColor(colors.HexColor("#4A4D52"))
+        c.setLineWidth(0.8)
+        c.roundRect(px, py, pw, ph, 4.4 * mm, stroke=1, fill=1)
+        _draw_screen(c, self.shots.get("mobile"), px + pb, py + pb, psw, psh, 3.2 * mm)
+        c.setFillColor(colors.black)
+        c.roundRect(px + pw / 2.0 - 3.2 * mm, py + ph - pb - 3.3 * mm, 6.4 * mm, 1.9 * mm, 0.95 * mm, stroke=0, fill=1)
+        self._label(c, px + pw / 2.0, "Mobile", "iPhone  |  390 x 844")
+
+
+# ---------- screenshots (free WordPress mShots service: real headless Chrome) ----------
+_MSHOTS = "https://s0.wp.com/mshots/v1/"
+# device -> (viewport width, viewport height, image width, image height); aspect ratios match to avoid clipping
+_DEVICES = {"desktop": (1440, 900, 1280, 800), "tablet": (820, 1180, 560, 806), "mobile": (390, 844, 360, 779)}
+
+
+def _fetch_mshot(url: str, dims, budget_s: float = 40.0) -> Optional[bytes]:
+    vpw, vph, w, h = dims
+    target = f"{_MSHOTS}{quote(url, safe='')}?w={w}&h={h}&vpw={vpw}&vph={vph}"
+    deadline = time.time() + budget_s
+    while time.time() < deadline:
+        try:
+            r = httpx.get(target, timeout=12.0, follow_redirects=True)
+            ctype = (r.headers.get("content-type") or "").lower()
+            final = str(r.url)
+            is_placeholder = ("/mshots/v1/default" in final) or ctype.endswith("gif")
+            if r.status_code == 200 and ctype.startswith("image/") and not is_placeholder and len(r.content) > 5000:
+                return r.content
+        except Exception:
+            pass
+        time.sleep(3.5)
+    return None
+
+
+def _capture_screenshots(url: str) -> dict:
+    """Fetch desktop/tablet/mobile screenshots in parallel. Never raises; missing devices are omitted."""
+    out = {}
+    try:
+        with ThreadPoolExecutor(3) as ex:
+            futs = {name: ex.submit(_fetch_mshot, url, dims) for name, dims in _DEVICES.items()}
+            for name, fut in futs.items():
+                data = fut.result()
+                if data:
+                    out[name] = data
+    except Exception:
+        traceback.print_exc()
+    return out
+
+
 class HBar(Flowable):
     """A rounded percentage bar, used for site-wide pattern visualization."""
 
@@ -524,59 +861,9 @@ def _finding_table(items, styles, cell_name) -> Table:
     return tbl
 
 
-def _build_report_pdf(req: ReportRequest) -> bytes:
-    buf = BytesIO()
-    doc = SimpleDocTemplate(
-        buf, pagesize=A4,
-        topMargin=18 * mm, bottomMargin=16 * mm, leftMargin=18 * mm, rightMargin=18 * mm,
-    )
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle("TitleX", parent=styles["Title"], alignment=TA_LEFT, fontSize=22, spaceAfter=1, textColor=colors.HexColor("#151A16"))
-    sub_style = ParagraphStyle("SubX", parent=styles["Normal"], textColor=colors.HexColor("#5B6660"), fontSize=9.5, spaceAfter=4)
-    h2_style = ParagraphStyle("H2X", parent=styles["Heading2"], fontSize=12, spaceBefore=14, spaceAfter=6, keepWithNext=1, textColor=colors.HexColor("#151A16"))
-    cell_name = ParagraphStyle("CellName", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#151A16"), leading=12.5)
-    cell_meta = ParagraphStyle("CellMeta", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#5B6660"), leading=11)
-
-    logo_flow = _image_flowable(_fetch_image_bytes(req.logo_url), 26 * mm, 26 * mm)
-    title_block = [
-        Paragraph("SEO Audit Report", title_style),
-        Paragraph(f"{_esc(req.url)}", sub_style),
-        Paragraph(f"Generated {datetime.now(timezone.utc).strftime('%d %B %Y')}", sub_style),
-    ]
-    story = [
-        _header_block(title_block, logo_flow),
-        Spacer(1, 6 * mm),
-    ]
-
-    all_findings = list(req.issues) + list(req.schema_findings) + list(req.ai_findings) + list(req.performance_findings)
-    counts = {"Issue": 0, "Warning": 0, "Opportunity": 0}
-    for it in all_findings:
-        if it.type in counts:
-            counts[it.type] += 1
-
-    # Scores row: two donuts + rating text
-    rating_style = ParagraphStyle("rating", parent=styles["Normal"], fontSize=12, leading=16, textColor=colors.HexColor("#151A16"))
-    rating_text = req.seo_rating or ""
-    rating_para = Paragraph(
-        f"<b>{rating_text}</b><br/><font size=9 color='#5B6660'>"
-        f"{counts.get('Issue', 0)} issue(s), {counts.get('Warning', 0)} warning(s) and "
-        f"{counts.get('Opportunity', 0)} opportunity(ies) found across this page.</font>",
-        rating_style,
-    )
-    score_row = Table(
-        [[ScoreDonut(req.seo_score, "SEO Score"), ScoreDonut(req.ai_score, "AI Readiness"), rating_para]],
-        colWidths=[40 * mm, 40 * mm, 82 * mm],
-    )
-    score_row.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (1, 0), "TOP"),
-        ("VALIGN", (2, 0), (2, 0), "MIDDLE"),
-        ("ALIGN", (0, 0), (1, 0), "CENTER"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-    ]))
-    story.append(score_row)
-    story.append(Spacer(1, 4 * mm))
-    story.append(_stat_bar(counts, styles))
-
+def _append_page_sections(story, req, styles, h2_style, cell_name, cell_meta):
+    """Appends every per-page audit section (summary, findings, keywords, schema, social, tags,
+    performance, redirects, AI-SEO, tech stack). Shared by the single-page and site reports."""
     # ---- SEO REPORT section ----
     story.append(Spacer(1, 7 * mm))
     story.append(_section_divider("SEO REPORT", styles))
@@ -739,6 +1026,63 @@ def _build_report_pdf(req: ReportRequest) -> bytes:
         ]))
         story.append(chip_tbl)
 
+
+
+def _build_report_pdf(req: ReportRequest) -> bytes:
+    buf = BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4,
+        topMargin=18 * mm, bottomMargin=16 * mm, leftMargin=18 * mm, rightMargin=18 * mm,
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle("TitleX", parent=styles["Title"], alignment=TA_LEFT, fontSize=22, spaceAfter=1, textColor=colors.HexColor("#151A16"))
+    sub_style = ParagraphStyle("SubX", parent=styles["Normal"], textColor=colors.HexColor("#5B6660"), fontSize=9.5, spaceAfter=4)
+    h2_style = ParagraphStyle("H2X", parent=styles["Heading2"], fontSize=12, spaceBefore=14, spaceAfter=6, keepWithNext=1, textColor=colors.HexColor("#151A16"))
+    cell_name = ParagraphStyle("CellName", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#151A16"), leading=12.5)
+    cell_meta = ParagraphStyle("CellMeta", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#5B6660"), leading=11)
+
+    logo_flow = _image_flowable(_fetch_image_bytes(req.logo_url), 26 * mm, 26 * mm)
+    title_block = [
+        Paragraph("SEO Audit Report", title_style),
+        Paragraph(f"{_esc(req.url)}", sub_style),
+        Paragraph(f"Generated {datetime.now(timezone.utc).strftime('%d %B %Y')}", sub_style),
+    ]
+    story = [
+        _header_block(title_block, logo_flow),
+        Spacer(1, 6 * mm),
+    ]
+
+    all_findings = list(req.issues) + list(req.schema_findings) + list(req.ai_findings) + list(req.performance_findings)
+    counts = {"Issue": 0, "Warning": 0, "Opportunity": 0}
+    for it in all_findings:
+        if it.type in counts:
+            counts[it.type] += 1
+
+    # Scores row: two donuts + rating text
+    rating_style = ParagraphStyle("rating", parent=styles["Normal"], fontSize=12, leading=16, textColor=colors.HexColor("#151A16"))
+    rating_text = req.seo_rating or ""
+    rating_para = Paragraph(
+        f"<b>{rating_text}</b><br/><font size=9 color='#5B6660'>"
+        f"{counts.get('Issue', 0)} issue(s), {counts.get('Warning', 0)} warning(s) and "
+        f"{counts.get('Opportunity', 0)} opportunity(ies) found across this page.</font>",
+        rating_style,
+    )
+    score_row = Table(
+        [[ScoreDonut(req.seo_score, "SEO Score"), ScoreDonut(req.ai_score, "AI Readiness"), rating_para]],
+        colWidths=[40 * mm, 40 * mm, 82 * mm],
+    )
+    score_row.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (1, 0), "TOP"),
+        ("VALIGN", (2, 0), (2, 0), "MIDDLE"),
+        ("ALIGN", (0, 0), (1, 0), "CENTER"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    story.append(score_row)
+    story.append(Spacer(1, 4 * mm))
+    story.append(_stat_bar(counts, styles))
+
+    _append_page_sections(story, req, styles, h2_style, cell_name, cell_meta)
+
     doc.build(story)
     buf.seek(0)
     return buf.read()
@@ -772,13 +1116,27 @@ class SitePageFinding(BaseModel):
 
 class SitePageResult(BaseModel):
     url: str
+    ok: bool = True
+    rendered: bool | None = None
     findings: list[SitePageFinding] = []
 
 
 class SiteReportRequest(BaseModel):
     domain: str
     logo_url: str = ""
+    include_screenshots: bool = True
+    home: dict = {}
     pages: list[SitePageResult] = []
+
+
+def _two_cards(left, right):
+    t = Table([[left, "", right]], colWidths=[79 * mm, 4 * mm, 79 * mm])
+    t.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    return t
 
 
 def _build_site_pdf(req: SiteReportRequest) -> bytes:
@@ -792,64 +1150,95 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
     sub_style = ParagraphStyle("SubX2", parent=styles["Normal"], textColor=colors.HexColor("#5B6660"), fontSize=9.5, spaceAfter=4)
     h2_style = ParagraphStyle("H2X2", parent=styles["Heading2"], fontSize=12, spaceBefore=14, spaceAfter=6, keepWithNext=1, textColor=colors.HexColor("#151A16"))
     cell_name = ParagraphStyle("CellName2", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#151A16"), leading=12.5)
+    cell_meta = ParagraphStyle("CellMeta2", parent=styles["Normal"], fontSize=8, textColor=colors.HexColor("#5B6660"), leading=11)
 
-    logo_flow = _image_flowable(_fetch_image_bytes(req.logo_url), 26 * mm, 26 * mm)
-    title_block = [
-        Paragraph("Full Site SEO Audit", title_style),
-        Paragraph(f"{req.domain}", sub_style),
-        Paragraph(f"Generated {datetime.now(timezone.utc).strftime('%d %B %Y')} &middot; {len(req.pages)} page(s) crawled", sub_style),
-    ]
-    story = [
-        _header_block(title_block, logo_flow),
-        Spacer(1, 6 * mm),
-    ]
+    home_req = None
+    if req.home:
+        try:
+            home_req = ReportRequest(**req.home)
+        except Exception:
+            traceback.print_exc()
 
+    shots = {}
+    if req.include_screenshots:
+        shot_url = (req.home or {}).get("url") or f"https://{req.domain}/"
+        shots = _capture_screenshots(shot_url)
+
+    pages = list(req.pages)
+    fetched = [p for p in pages if p.ok]
+    n = len(fetched)
     counts = {"Issue": 0, "Warning": 0, "Opportunity": 0}
     by_check: dict[str, dict] = {}
-    for pg in req.pages:
+    err = warn = opp = clean = 0
+    rendered_n = raw_n = 0
+    for pg in fetched:
+        types = {f.type for f in pg.findings}
+        if "Issue" in types:
+            err += 1
+        elif "Warning" in types:
+            warn += 1
+        elif "Opportunity" in types:
+            opp += 1
+        else:
+            clean += 1
+        if pg.rendered:
+            rendered_n += 1
+        else:
+            raw_n += 1
         for f in pg.findings:
             if f.type in counts:
                 counts[f.type] += 1
             by_check.setdefault(f.name, {"count": 0, "type": f.type})
             by_check[f.name]["count"] += 1
+    failed_n = len(pages) - n
+    health = round(100 * (n - err) / n) if n else 0
 
-    clean_pages = sum(1 for p in req.pages if not p.findings)
-    site_score = round(100 * clean_pages / len(req.pages)) if req.pages else 0
+    logo_flow = _image_flowable(_fetch_image_bytes(req.logo_url), 26 * mm, 26 * mm)
+    title_block = [
+        Paragraph("Full Site SEO Audit", title_style),
+        Paragraph(f"{_esc(req.domain)}", sub_style),
+        Paragraph(f"Generated {datetime.now(timezone.utc).strftime('%d %B %Y')} &middot; {len(pages)} page(s) crawled", sub_style),
+    ]
+    story = [_header_block(title_block, logo_flow), Spacer(1, 5 * mm)]
 
-    rating_style = ParagraphStyle("rating2", parent=styles["Normal"], fontSize=12, leading=16, textColor=colors.HexColor("#151A16"))
-    rating_para = Paragraph(
-        f"<b>{clean_pages} of {len(req.pages)} pages clean</b><br/>"
-        f"<font size=9 color='#5B6660'>{counts.get('Issue', 0)} issue(s), {counts.get('Warning', 0)} warning(s) and "
-        f"{counts.get('Opportunity', 0)} opportunity(ies) found across the crawled pages.</font>",
-        rating_style,
-    )
-    score_row = Table(
-        [[ScoreDonut(site_score, "Pages Clean"), rating_para]],
-        colWidths=[44 * mm, 118 * mm],
-    )
-    score_row.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (0, 0), "TOP"),
-        ("VALIGN", (1, 0), (1, 0), "MIDDLE"),
-        ("ALIGN", (0, 0), (0, 0), "CENTER"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-    ]))
-    story.append(score_row)
+    # ---- dashboard (Ahrefs-style) ----
+    story.append(_two_cards(
+        HealthCard(79 * mm, 62 * mm, health, "% of crawled pages without errors"),
+        IssuesDistCard(79 * mm, 62 * mm, counts, n),
+    ))
     story.append(Spacer(1, 4 * mm))
-    story.append(_stat_bar(counts, styles))
-    story.append(Spacer(1, 7 * mm))
-    story.append(_section_divider("SITE-WIDE PATTERNS", styles))
+    story.append(_two_cards(
+        DonutCard(79 * mm, 50 * mm, "Pages by status", [
+            ("With errors", err, colors.HexColor("#C4382B")),
+            ("With warnings", warn, colors.HexColor("#D98A0B")),
+            ("Notices only", opp, colors.HexColor("#7BC79A")),
+            ("Clean", clean, colors.HexColor("#1F8A5B")),
+        ], n, "pages"),
+        DonutCard(79 * mm, 50 * mm, "Crawl method", [
+            ("JS-rendered", rendered_n, colors.HexColor("#1F8A5B")),
+            ("Raw HTML", raw_n, colors.HexColor("#D98A0B")),
+            ("Not fetched", failed_n, colors.HexColor("#C4382B")),
+        ], len(pages), "pages"),
+    ))
+    story.append(Spacer(1, 5 * mm))
+    if shots:
+        story.append(DeviceShowcase(shots))
+    elif req.include_screenshots:
+        story.append(Paragraph("<font size=8 color='#8A938C'>Device previews unavailable: the screenshot service did not respond in time.</font>", cell_name))
 
+    # ---- top issues ----
     if by_check:
+        story.append(Spacer(1, 7 * mm))
+        story.append(_section_divider("TOP ISSUES  (SITE-WIDE)", styles))
         rows_sorted = sorted(by_check.items(), key=lambda kv: (_SEVERITY_ORDER.get(kv[1]["type"], 4), -kv[1]["count"]))
         rows = []
         for name, info in rows_sorted:
             color = _SEVERITY_COLOR.get(info["type"], colors.grey)
-            pages_pct = round(100 * info["count"] / len(req.pages)) if req.pages else 0
-            name_p = Paragraph(f"<b>{name}</b>", cell_name)
-            count_p = Paragraph(f"<font size=8.5>{info['count']}/{len(req.pages)}</font>", cell_name)
-            rows.append([name_p, HBar(pages_pct, color), count_p])
+            pages_pct = round(100 * info["count"] / n) if n else 0
+            rows.append([Paragraph(f"<b>{_esc(name)}</b>", cell_name), HBar(pages_pct, color),
+                         Paragraph(f"<font size=8.5>{info['count']}/{n}</font>", cell_name)])
         tbl = Table(rows, colWidths=[68 * mm, 78 * mm, 16 * mm])
-        style_cmds = [
+        cmds = [
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("TOPPADDING", (0, 0), (-1, -1), 6),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
@@ -859,31 +1248,26 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
         for idx, (name, info) in enumerate(rows_sorted):
             bar = _SEVERITY_COLOR.get(info["type"])
             if bar:
-                style_cmds.append(("LINEBEFORE", (0, idx), (0, idx), 2.5, bar))
-        tbl.setStyle(TableStyle(style_cmds))
+                cmds.append(("LINEBEFORE", (0, idx), (0, idx), 2.5, bar))
+        tbl.setStyle(TableStyle(cmds))
         story.append(tbl)
 
-    if req.pages:
+    # ---- per-page breakdown ----
+    if pages:
         story.append(Spacer(1, 7 * mm))
         story.append(_section_divider("PER-PAGE BREAKDOWN  (WORST FIRST)", styles))
-        pages_sorted = sorted(req.pages, key=lambda p: -len(p.findings))
+        pages_sorted = sorted(pages, key=lambda p: -len(p.findings))
         rows = []
         for pg in pages_sorted:
-            issue_count = len(pg.findings)
-            color = colors.HexColor("#C4382B") if issue_count >= 3 else (
-                colors.HexColor("#D98A0B") if issue_count else colors.HexColor("#1F8A5B"))
-            names = ", ".join(f.name for f in pg.findings) if pg.findings else "No issues found"
-            combined = Paragraph(
-                f"<font size=8.5>{pg.url}</font><br/><font size=7.5 color='#5B6660'>{names}</font>",
-                cell_name,
-            )
-            count_p = Paragraph(
-                f"<font color='{color.hexval()}'><b>{issue_count}</b></font>",
-                ParagraphStyle("pgX", parent=styles["Normal"], alignment=2, fontSize=11),
-            )
-            rows.append([combined, count_p])
+            cnt = len(pg.findings)
+            color = colors.HexColor("#C4382B") if cnt >= 3 else (colors.HexColor("#D98A0B") if cnt else colors.HexColor("#1F8A5B"))
+            names = ", ".join(f.name for f in pg.findings) if pg.findings else ("No issues found" if pg.ok else "Could not be fetched")
+            rows.append([
+                Paragraph(f"<font size=8.5>{_esc(pg.url)}</font><br/><font size=7.5 color='#5B6660'>{_esc(names)}</font>", cell_name),
+                Paragraph(f"<font color='{color.hexval()}'><b>{cnt}</b></font>", ParagraphStyle("pgX", parent=styles["Normal"], alignment=2, fontSize=11)),
+            ])
         tbl2 = Table(rows, colWidths=[146 * mm, 16 * mm])
-        style_cmds2 = [
+        cmds2 = [
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("TOPPADDING", (0, 0), (-1, -1), 7),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
@@ -892,11 +1276,32 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
         ]
         for idx, pg in enumerate(pages_sorted):
             cnt = len(pg.findings)
-            bar = colors.HexColor("#C4382B") if cnt >= 3 else (
-                colors.HexColor("#D98A0B") if cnt else colors.HexColor("#1F8A5B"))
-            style_cmds2.append(("LINEBEFORE", (0, idx), (0, idx), 2.5, bar))
-        tbl2.setStyle(TableStyle(style_cmds2))
+            bar = colors.HexColor("#C4382B") if cnt >= 3 else (colors.HexColor("#D98A0B") if cnt else colors.HexColor("#1F8A5B"))
+            cmds2.append(("LINEBEFORE", (0, idx), (0, idx), 2.5, bar))
+        tbl2.setStyle(TableStyle(cmds2))
         story.append(tbl2)
+
+    # ---- homepage audit: every tab, same as the single-page report ----
+    if home_req is not None:
+        story.append(Spacer(1, 7 * mm))
+        story.append(_section_divider("PAGE AUDIT  (ALL TABS)", styles))
+        story.append(Spacer(1, 3 * mm))
+        story.append(Paragraph(f"<font size=8.5 color='#5B6660'>{_esc(home_req.url)}</font>", cell_name))
+        story.append(Spacer(1, 3 * mm))
+        rating_para = Paragraph(
+            f"<b>{_esc(home_req.seo_rating or '')}</b><br/><font size=9 color='#5B6660'>Detailed results for the audited page follow, covering every tab of the tool.</font>",
+            ParagraphStyle("rating3", parent=styles["Normal"], fontSize=12, leading=16, textColor=colors.HexColor("#151A16")),
+        )
+        score_row = Table(
+            [[ScoreDonut(home_req.seo_score, "SEO Score"), ScoreDonut(home_req.ai_score, "AI Readiness"), rating_para]],
+            colWidths=[40 * mm, 40 * mm, 82 * mm],
+        )
+        score_row.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (1, 0), "TOP"), ("VALIGN", (2, 0), (2, 0), "MIDDLE"),
+            ("ALIGN", (0, 0), (1, 0), "CENTER"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        story.append(score_row)
+        _append_page_sections(story, home_req, styles, h2_style, cell_name, cell_meta)
 
     doc.build(story)
     buf.seek(0)
