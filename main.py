@@ -249,7 +249,7 @@ _SEVERITY_ORDER = {"Issue": 0, "Warning": 1, "Opportunity": 2, "Good": 3}
 
 from reportlab.graphics.shapes import Drawing, Circle, String, Wedge
 from reportlab.graphics import renderPDF
-from reportlab.platypus import Flowable, Image, Spacer
+from reportlab.platypus import CondPageBreak, Flowable, Image, Spacer
 from reportlab.lib.utils import ImageReader
 from xml.sax.saxutils import escape as _esc
 
@@ -690,43 +690,104 @@ class DeviceShowcase(Flowable):
         self._label(c, px + pw / 2.0, "Mobile", "iPhone  |  390 x 844")
 
 
-# ---------- screenshots (free WordPress mShots service: real headless Chrome) ----------
+# ---------- screenshots: Microlink (real device emulation) first, WordPress mShots as fallback ----------
+_MICROLINK_KEY = os.environ.get("MICROLINK_API_KEY")
 _MSHOTS = "https://s0.wp.com/mshots/v1/"
-# device -> (viewport width, viewport height, image width, image height); aspect ratios match to avoid clipping
-_DEVICES = {"desktop": (1440, 900, 1280, 800), "tablet": (820, 1180, 560, 806), "mobile": (390, 844, 360, 779)}
+# viewport (vpw x vph), mShots output size (w x h, same aspect ratio), mobile emulation, pixel density
+_DEVICES = {
+    "desktop": {"vpw": 1440, "vph": 900, "w": 1280, "h": 800, "mobile": False, "dsf": 1},
+    "tablet": {"vpw": 820, "vph": 1180, "w": 560, "h": 806, "mobile": True, "dsf": 2},
+    "mobile": {"vpw": 390, "vph": 844, "w": 360, "h": 779, "mobile": True, "dsf": 2},
+}
 
 
-def _fetch_mshot(url: str, dims, budget_s: float = 40.0) -> Optional[bytes]:
-    vpw, vph, w, h = dims
-    target = f"{_MSHOTS}{quote(url, safe='')}?w={w}&h={h}&vpw={vpw}&vph={vph}"
-    deadline = time.time() + budget_s
-    while time.time() < deadline:
-        try:
-            r = httpx.get(target, timeout=12.0, follow_redirects=True)
-            ctype = (r.headers.get("content-type") or "").lower()
-            final = str(r.url)
-            is_placeholder = ("/mshots/v1/default" in final) or ctype.endswith("gif")
-            if r.status_code == 200 and ctype.startswith("image/") and not is_placeholder and len(r.content) > 5000:
-                return r.content
-        except Exception:
-            pass
-        time.sleep(3.5)
+def _try_microlink(url: str, spec: dict, trace: list) -> Optional[bytes]:
+    endpoint = "https://pro.microlink.io" if _MICROLINK_KEY else "https://api.microlink.io"
+    headers = {"x-api-key": _MICROLINK_KEY} if _MICROLINK_KEY else {}
+    params = {
+        "url": url, "screenshot": "true", "meta": "false", "embed": "screenshot.url",
+        "screenshot.type": "jpeg",
+        "viewport.width": spec["vpw"], "viewport.height": spec["vph"],
+        "viewport.deviceScaleFactor": spec["dsf"],
+        "viewport.isMobile": "true" if spec["mobile"] else "false",
+        "viewport.hasTouch": "true" if spec["mobile"] else "false",
+    }
+    t0 = time.time()
+    try:
+        r = httpx.get(endpoint, params=params, headers=headers, timeout=35.0, follow_redirects=True)
+        ctype = (r.headers.get("content-type") or "").lower()
+        entry = {"provider": "microlink", "status": r.status_code, "content_type": ctype,
+                 "bytes": len(r.content), "seconds": round(time.time() - t0, 1)}
+        if not ctype.startswith("image/"):
+            entry["body"] = r.text[:160]
+        trace.append(entry)
+        if r.status_code == 200 and ctype.startswith("image/") and len(r.content) > 5000:
+            return r.content
+    except Exception as exc:
+        trace.append({"provider": "microlink", "error": str(exc)[:160], "seconds": round(time.time() - t0, 1)})
     return None
 
 
-def _capture_screenshots(url: str) -> dict:
-    """Fetch desktop/tablet/mobile screenshots in parallel. Never raises; missing devices are omitted."""
-    out = {}
+def _try_mshots(url: str, spec: dict, trace: list, budget_s: float = 25.0) -> Optional[bytes]:
+    target = f"{_MSHOTS}{quote(url, safe='')}?w={spec['w']}&h={spec['h']}&vpw={spec['vpw']}&vph={spec['vph']}"
+    deadline = time.time() + budget_s
+    attempts, last = 0, {}
+    while time.time() < deadline:
+        attempts += 1
+        try:
+            r = httpx.get(target, timeout=12.0, follow_redirects=True)
+            ctype = (r.headers.get("content-type") or "").lower()
+            placeholder = ("/mshots/v1/default" in str(r.url)) or ctype.endswith("gif")
+            last = {"provider": "mshots", "status": r.status_code, "content_type": ctype,
+                    "bytes": len(r.content), "placeholder": placeholder, "attempts": attempts}
+            if r.status_code == 200 and ctype.startswith("image/") and not placeholder and len(r.content) > 5000:
+                trace.append(last)
+                return r.content
+        except Exception as exc:
+            last = {"provider": "mshots", "error": str(exc)[:160], "attempts": attempts}
+        time.sleep(3.5)
+    trace.append(last or {"provider": "mshots", "error": "no attempt made"})
+    return None
+
+
+def _fetch_screenshot(url: str, spec: dict, trace: list) -> Optional[bytes]:
+    return _try_microlink(url, spec, trace) or _try_mshots(url, spec, trace)
+
+
+def _capture_screenshots(url: str):
+    """Fetch desktop/tablet/mobile screenshots in parallel. Never raises. Returns (images, trace)."""
+    out, trace = {}, []
     try:
         with ThreadPoolExecutor(3) as ex:
-            futs = {name: ex.submit(_fetch_mshot, url, dims) for name, dims in _DEVICES.items()}
-            for name, fut in futs.items():
+            futs = {}
+            for name, spec in _DEVICES.items():
+                t: list = []
+                futs[name] = (ex.submit(_fetch_screenshot, url, spec, t), t)
+            for name, (fut, t) in futs.items():
                 data = fut.result()
+                for e in t:
+                    e["device"] = name
+                trace.extend(t)
                 if data:
                     out[name] = data
     except Exception:
         traceback.print_exc()
-    return out
+    for e in trace:
+        print("screenshot:", e)  # visible in the Render logs
+    return out, trace
+
+
+def _shot_reason(trace: list) -> str:
+    seen = {}
+    for e in trace:
+        p = e.get("provider", "?")
+        if "error" in e:
+            seen[p] = f"{p}: {e['error'][:40]}"
+        elif e.get("placeholder"):
+            seen[p] = f"{p}: still generating"
+        else:
+            seen[p] = f"{p}: HTTP {e.get('status')}"
+    return "; ".join(seen.values())
 
 
 class HBar(Flowable):
@@ -866,6 +927,7 @@ def _append_page_sections(story, req, styles, h2_style, cell_name, cell_meta):
     performance, redirects, AI-SEO, tech stack). Shared by the single-page and site reports."""
     # ---- SEO REPORT section ----
     story.append(Spacer(1, 7 * mm))
+    story.append(CondPageBreak(45 * mm))
     story.append(_section_divider("SEO REPORT", styles))
 
     if req.summary:
@@ -980,6 +1042,7 @@ def _append_page_sections(story, req, styles, h2_style, cell_name, cell_meta):
     # ---- AI-SEO (GEO / AEO) REPORT section ----
     if req.ai_findings:
         story.append(Spacer(1, 7 * mm))
+        story.append(CondPageBreak(45 * mm))
         story.append(_section_divider("AI-SEO REPORT  (GEO / AEO)", styles))
         story.append(Paragraph("AI crawler & answer-engine readiness", h2_style))
         story.append(_finding_table(req.ai_findings, styles, cell_name))
@@ -1159,10 +1222,10 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
         except Exception:
             traceback.print_exc()
 
-    shots = {}
+    shots, shot_trace = {}, []
     if req.include_screenshots:
         shot_url = (req.home or {}).get("url") or f"https://{req.domain}/"
-        shots = _capture_screenshots(shot_url)
+        shots, shot_trace = _capture_screenshots(shot_url)
 
     pages = list(req.pages)
     fetched = [p for p in pages if p.ok]
@@ -1224,11 +1287,12 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
     if shots:
         story.append(DeviceShowcase(shots))
     elif req.include_screenshots:
-        story.append(Paragraph("<font size=8 color='#8A938C'>Device previews unavailable: the screenshot service did not respond in time.</font>", cell_name))
+        story.append(Paragraph(f"<font size=8 color='#8A938C'>Device previews unavailable ({_esc(_shot_reason(shot_trace) or 'no response')}).</font>", cell_name))
 
     # ---- top issues ----
     if by_check:
         story.append(Spacer(1, 7 * mm))
+        story.append(CondPageBreak(45 * mm))
         story.append(_section_divider("TOP ISSUES  (SITE-WIDE)", styles))
         rows_sorted = sorted(by_check.items(), key=lambda kv: (_SEVERITY_ORDER.get(kv[1]["type"], 4), -kv[1]["count"]))
         rows = []
@@ -1255,6 +1319,7 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
     # ---- per-page breakdown ----
     if pages:
         story.append(Spacer(1, 7 * mm))
+        story.append(CondPageBreak(45 * mm))
         story.append(_section_divider("PER-PAGE BREAKDOWN  (WORST FIRST)", styles))
         pages_sorted = sorted(pages, key=lambda p: -len(p.findings))
         rows = []
@@ -1284,6 +1349,7 @@ def _build_site_pdf(req: SiteReportRequest) -> bytes:
     # ---- homepage audit: every tab, same as the single-page report ----
     if home_req is not None:
         story.append(Spacer(1, 7 * mm))
+        story.append(CondPageBreak(45 * mm))
         story.append(_section_divider("PAGE AUDIT  (ALL TABS)", styles))
         story.append(Spacer(1, 3 * mm))
         story.append(Paragraph(f"<font size=8.5 color='#5B6660'>{_esc(home_req.url)}</font>", cell_name))
@@ -1355,3 +1421,18 @@ def root():
         "endpoints": ["/api/redirects?url=", "/api/redirects/variants?domain=", "/api/backlinks?domain=", "/api/traffic?site_url="],
         "docs": "/docs",
     }
+
+
+@app.get("/api/debug/screenshot")
+def debug_screenshot(url: str = Query(..., description="Page URL, including https://"),
+                     device: str = Query("mobile", description="desktop | tablet | mobile")):
+    """Diagnostic: shows exactly what each screenshot service returned for a URL."""
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "URL must start with http:// or https://")
+    spec = _DEVICES.get(device)
+    if not spec:
+        raise HTTPException(400, "device must be desktop, tablet or mobile")
+    trace: list = []
+    data = _fetch_screenshot(url, spec, trace)
+    return {"ok": bool(data), "bytes": len(data) if data else 0,
+            "microlink_key_configured": bool(_MICROLINK_KEY), "attempts": trace}
